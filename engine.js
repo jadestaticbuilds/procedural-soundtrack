@@ -94,6 +94,42 @@
     return t;
   }
 
+  // Parse ?seed=&bpm=&key=&intensity= (key = root MIDI). Returns {} fields only when valid.
+  function parseParams(search) {
+    var out = {};
+    var q = new URLSearchParams(search || '');
+    var seed = parseInt(q.get('seed'), 10);
+    if (isFinite(seed) && seed >= 0) out.seed = seed >>> 0;
+    var bpm = parseFloat(q.get('bpm'));
+    if (isFinite(bpm) && bpm >= 60 && bpm <= 220) out.bpm = bpm;
+    var key = parseInt(q.get('key'), 10);
+    if (isFinite(key) && key >= 24 && key <= 72) out.keyRoot = key;
+    var inten = parseFloat(q.get('intensity'));
+    if (isFinite(inten)) out.intensity = Math.max(0, Math.min(1, inten > 1 ? inten / 100 : inten));
+    return out;
+  }
+
+  // 16-bit PCM WAV encode. channels: array of Float32Array (1 or 2). Returns Uint8Array.
+  function encodeWav(channels, sampleRate) {
+    var nCh = channels.length, len = channels[0].length;
+    var bytes = 44 + len * nCh * 2;
+    var buf = new ArrayBuffer(bytes), v = new DataView(buf);
+    function wstr(off, str) { for (var i = 0; i < str.length; i++) v.setUint8(off + i, str.charCodeAt(i)); }
+    wstr(0, 'RIFF'); v.setUint32(4, bytes - 8, true); wstr(8, 'WAVE');
+    wstr(12, 'fmt '); v.setUint32(16, 16, true); v.setUint16(20, 1, true);
+    v.setUint16(22, nCh, true); v.setUint32(24, sampleRate, true);
+    v.setUint32(28, sampleRate * nCh * 2, true); v.setUint16(32, nCh * 2, true);
+    v.setUint16(34, 16, true); wstr(36, 'data'); v.setUint32(40, len * nCh * 2, true);
+    var off = 44;
+    for (var i = 0; i < len; i++) {
+      for (var c = 0; c < nCh; c++) {
+        var x = Math.max(-1, Math.min(1, channels[c][i]));
+        v.setInt16(off, x < 0 ? x * 0x8000 : x * 0x7FFF, true); off += 2;
+      }
+    }
+    return new Uint8Array(buf);
+  }
+
   /* ---------------- Audio engine ---------------- */
 
   function Engine(opts) {
@@ -217,6 +253,45 @@
     this.keyRoot = rootMidi; this._buildTrack();
   };
 
+  // Render one full 32-bar loop offline -> Promise<Uint8Array WAV bytes>.
+  Engine.prototype.renderLoopWav = function () {
+    var self = this;
+    var OAC = global.OfflineAudioContext || global.webkitOfflineAudioContext;
+    if (!OAC) return Promise.reject(new Error('OfflineAudioContext not supported'));
+    var sr = 44100;
+    var dur = barDuration(this.bpm) * 32 + 1.5; // tail for delay/bells
+    var ctx = new OAC(2, Math.ceil(sr * dur), sr);
+    // swap live graph for offline graph, restore after scheduling
+    var saved = { ctx: this._ctx, master: this.master, delay: this.delay, noise: this._noise };
+    this._ctx = ctx; this._offline = true;
+    this.master = ctx.createGain(); this.master.gain.value = this.muted ? 0 : this.volume;
+    var comp = ctx.createDynamicsCompressor();
+    comp.threshold.value = -18; comp.ratio.value = 4;
+    this.master.connect(comp); comp.connect(ctx.destination);
+    this.delay = ctx.createDelay(1);
+    this.delay.delayTime.value = secondsPerBeat(this.bpm) * 0.75;
+    var fb = ctx.createGain(); fb.gain.value = 0.32;
+    var dFilter = ctx.createBiquadFilter(); dFilter.type = 'lowpass'; dFilter.frequency.value = 3200;
+    this.delay.connect(dFilter); dFilter.connect(fb); fb.connect(this.delay);
+    var dOut = ctx.createGain(); dOut.gain.value = 0.35;
+    this.delay.connect(dOut); dOut.connect(this.master);
+    this._noise = ctx.createBuffer(1, sr, sr);
+    var nd = this._noise.getChannelData(0);
+    var nrng = mulberry32(this.seed ^ 0x51ab);
+    for (var i = 0; i < nd.length; i++) nd[i] = nrng() * 2 - 1;
+    try {
+      for (var bar = 0; bar < 32; bar++) {
+        this._scheduleBar(bar, 0.05 + bar * barDuration(this.bpm));
+      }
+    } finally {
+      this._ctx = saved.ctx; this.master = saved.master;
+      this.delay = saved.delay; this._noise = saved.noise; this._offline = false;
+    }
+    return ctx.startRendering().then(function (buf) {
+      return encodeWav([buf.getChannelData(0), buf.getChannelData(1)], buf.sampleRate);
+    });
+  };
+
   /* ---- voices ---- */
 
   Engine.prototype._kick = function (t, vel) {
@@ -337,7 +412,7 @@
     var rng = mulberry32(this._barSeeds[bar]);
     var beat = secondsPerBeat(this.bpm), barDur = barDuration(this.bpm);
     var self = this;
-    if (this.onSection && bar % 4 === 0) {
+    if (this.onSection && !this._offline && bar % 4 === 0) {
       var delayMs = Math.max(0, (t0 - this._ctx.currentTime) * 1000);
       setTimeout(function () { if (self.onSection) self.onSection(section, bar); }, delayMs);
     }
@@ -412,7 +487,9 @@
     stepDuration: stepDuration,
     stepTime: stepTime,
     midiToFreq: midiToFreq,
-    NOTE_NAMES: NOTE_NAMES
+    NOTE_NAMES: NOTE_NAMES,
+    parseParams: parseParams,
+    encodeWav: encodeWav
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   global.ProceduralSoundtrack = api;

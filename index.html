@@ -44,6 +44,12 @@
   </div>
 
   <div class="row">
+    <button id="copyLink" style="flex:1">Copy seed link</button>
+    <button id="download" style="flex:1">Download WAV</button>
+  </div>
+  <div id="saveMsg" style="font-size:13px;color:#9fd8bf;min-height:18px"></div>
+
+  <div class="row">
     <label for="intensity">Intensity</label>
     <input type="range" id="intensity" min="0" max="100" value="70">
   </div>
@@ -63,7 +69,7 @@
     <select id="key"></select>
   </div>
 
-  <div class="note">Same seed = same track, forever. Intensity is what a game would drive
+  <div class="note">Same seed = same track, forever. Copy seed link shares this exact track; Download WAV saves one full 32-bar loop. Intensity is what a game would drive
   from gameplay (calm menu → low, action → high). Arrangement loops every 32 bars:
   intro → build → drop → breakdown. Private Stage 1 — sound quality verdict is yours.</div>
 
@@ -72,9 +78,12 @@
 (function () {
   'use strict';
   var PS = window.ProceduralSoundtrack;
-  var seed = Math.floor(Math.random() * 1e9);
+  var params = PS.parseParams(window.location.search);
+  var seed = params.seed != null ? params.seed : Math.floor(Math.random() * 1e9);
   var music = new PS.Engine({
-    seed: seed, bpm: 174, intensity: 0.7,
+    seed: seed, bpm: params.bpm || 174,
+    keyRoot: params.keyRoot != null ? params.keyRoot : 45,
+    intensity: params.intensity != null ? params.intensity : 0.7,
     onSection: function (section) {
       document.getElementById('section').textContent = section;
     }
@@ -85,7 +94,7 @@
     var opt = document.createElement('option');
     opt.value = 41 + i; // F2..E3 roots
     opt.textContent = name + ' minor';
-    if (41 + i === 45) opt.selected = true;
+    if (41 + i === music.keyRoot) opt.selected = true;
     keySel.appendChild(opt);
   });
 
@@ -96,7 +105,15 @@
     });
     document.getElementById('chords').textContent = names.join('  →  ');
   }
-  showTrack();
+  document.getElementById('intensity').value = Math.round(music.intensity * 100);
+  document.getElementById('bpm').value = String(music.bpm);
+  function syncUrl() {
+    var q = '?seed=' + music.seed + '&bpm=' + music.bpm +
+      '&key=' + music.keyRoot + '&intensity=' + music.intensity.toFixed(2);
+    try { history.replaceState(null, '', q); } catch (e) {}
+    return window.location.origin + window.location.pathname + q;
+  }
+  showTrack(); syncUrl();
 
   var playBtn = document.getElementById('play');
   playBtn.addEventListener('click', function () {
@@ -112,20 +129,50 @@
 
   document.getElementById('newSeed').addEventListener('click', function () {
     music.setSeed(Math.floor(Math.random() * 1e9));
-    showTrack();
+    showTrack(); syncUrl();
   });
   document.getElementById('intensity').addEventListener('input', function (e) {
-    music.setIntensity(e.target.value / 100);
+    music.setIntensity(e.target.value / 100); syncUrl();
   });
   document.getElementById('volume').addEventListener('input', function (e) {
     music.setVolume(e.target.value / 100);
   });
   document.getElementById('bpm').addEventListener('change', function (e) {
-    music.setBpm(parseInt(e.target.value, 10));
+    music.setBpm(parseInt(e.target.value, 10)); syncUrl();
   });
   keySel.addEventListener('change', function (e) {
     music.setKey(parseInt(e.target.value, 10));
-    showTrack();
+    showTrack(); syncUrl();
+  });
+  var saveMsg = document.getElementById('saveMsg');
+  document.getElementById('copyLink').addEventListener('click', function () {
+    var link = syncUrl();
+    function done() { saveMsg.textContent = 'Seed link copied — opening it plays this exact track.'; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(link).then(done, function () {
+        saveMsg.textContent = link;
+      });
+    } else { saveMsg.textContent = link; }
+  });
+  var dlBtn = document.getElementById('download');
+  dlBtn.addEventListener('click', function () {
+    dlBtn.disabled = true;
+    dlBtn.textContent = 'Rendering…';
+    saveMsg.textContent = 'Rendering one full 32-bar loop…';
+    music.renderLoopWav().then(function (bytes) {
+      var blob = new Blob([bytes], { type: 'audio/wav' });
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'procedural-' + music.seed + '.wav';
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(function () { URL.revokeObjectURL(a.href); }, 4000);
+      saveMsg.textContent = 'Saved procedural-' + music.seed + '.wav';
+    }).catch(function (err) {
+      saveMsg.textContent = 'Render failed: ' + (err && err.message ? err.message : err);
+    }).then(function () {
+      dlBtn.disabled = false;
+      dlBtn.textContent = 'Download WAV';
+    });
   });
 })();
 </script>
