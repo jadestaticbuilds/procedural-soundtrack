@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Procedural Soundtrack — Stage 1 demo</title>
+<style>
+  * { box-sizing: border-box; -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
+  html, body { margin: 0; padding: 0; background: #071018; color: #d9f2e4;
+    font-family: system-ui, -apple-system, sans-serif; min-height: 100dvh; }
+  body { padding: 20px 18px 34px; padding-bottom: max(34px, calc(10px + env(safe-area-inset-bottom)));
+    max-width: 520px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 6px 0 2px; letter-spacing: .04em; }
+  .sub { color: #7fae97; font-size: 13px; margin-bottom: 22px; }
+  #section { font-size: 30px; font-weight: 700; text-transform: uppercase;
+    letter-spacing: .14em; color: #2ee6a8; min-height: 40px; }
+  #chords { color: #9fd8bf; font-size: 14px; min-height: 20px; margin-bottom: 18px; }
+  button { background: #0e2a22; color: #d9f2e4; border: 1px solid #2ee6a8;
+    border-radius: 12px; padding: 14px 18px; font-size: 16px; min-height: 52px; cursor: pointer; }
+  button:active { background: #14503e; }
+  #play { width: 100%; font-size: 19px; font-weight: 700; margin-bottom: 18px; }
+  .row { display: flex; gap: 10px; align-items: center; margin: 14px 0; }
+  .row label { width: 92px; font-size: 14px; color: #9fd8bf; flex: none; }
+  .row input[type=range] { flex: 1; height: 36px; accent-color: #2ee6a8; }
+  .row select { flex: 1; background: #0e2a22; color: #d9f2e4; border: 1px solid #2a5a49;
+    border-radius: 10px; padding: 12px; font-size: 16px; min-height: 48px; }
+  #seedRow { justify-content: space-between; }
+  #seed { font-family: ui-monospace, monospace; font-size: 15px; color: #d9f2e4; }
+  .note { color: #5f8571; font-size: 12px; margin-top: 24px; line-height: 1.5; }
+</style>
+</head>
+<body>
+  <h1>Procedural Soundtrack</h1>
+  <div class="sub">Stage 1 · liquid drum &amp; bass, generated live in code · no samples, no credits</div>
+
+  <div id="section">—</div>
+  <div id="chords"></div>
+
+  <button id="play">▶ Play</button>
+
+  <div class="row" id="seedRow">
+    <span>Seed <span id="seed"></span></span>
+    <button id="newSeed">New seed</button>
+  </div>
+
+  <div class="row">
+    <label for="intensity">Intensity</label>
+    <input type="range" id="intensity" min="0" max="100" value="70">
+  </div>
+  <div class="row">
+    <label for="volume">Volume</label>
+    <input type="range" id="volume" min="0" max="100" value="80">
+  </div>
+  <div class="row">
+    <label for="bpm">BPM</label>
+    <select id="bpm">
+      <option>160</option><option>168</option><option selected>174</option>
+      <option>176</option><option>180</option>
+    </select>
+  </div>
+  <div class="row">
+    <label for="key">Key</label>
+    <select id="key"></select>
+  </div>
+
+  <div class="note">Same seed = same track, forever. Intensity is what a game would drive
+  from gameplay (calm menu → low, action → high). Arrangement loops every 32 bars:
+  intro → build → drop → breakdown. Private Stage 1 — sound quality verdict is yours.</div>
+
+<script src="engine.js"></script>
+<script>
+(function () {
+  'use strict';
+  var PS = window.ProceduralSoundtrack;
+  var seed = Math.floor(Math.random() * 1e9);
+  var music = new PS.Engine({
+    seed: seed, bpm: 174, intensity: 0.7,
+    onSection: function (section) {
+      document.getElementById('section').textContent = section;
+    }
+  });
+
+  var keySel = document.getElementById('key');
+  PS.NOTE_NAMES.forEach(function (name, i) {
+    var opt = document.createElement('option');
+    opt.value = 41 + i; // F2..E3 roots
+    opt.textContent = name + ' minor';
+    if (41 + i === 45) opt.selected = true;
+    keySel.appendChild(opt);
+  });
+
+  function showTrack() {
+    document.getElementById('seed').textContent = music.seed;
+    var names = music.progression.map(function (c) {
+      return PS.NOTE_NAMES[c.root % 12] + c.quality;
+    });
+    document.getElementById('chords').textContent = names.join('  →  ');
+  }
+  showTrack();
+
+  var playBtn = document.getElementById('play');
+  playBtn.addEventListener('click', function () {
+    if (music.playing) {
+      music.stop();
+      playBtn.textContent = '▶ Play';
+      document.getElementById('section').textContent = '—';
+    } else {
+      music.start();
+      playBtn.textContent = '■ Stop';
+    }
+  });
+
+  document.getElementById('newSeed').addEventListener('click', function () {
+    music.setSeed(Math.floor(Math.random() * 1e9));
+    showTrack();
+  });
+  document.getElementById('intensity').addEventListener('input', function (e) {
+    music.setIntensity(e.target.value / 100);
+  });
+  document.getElementById('volume').addEventListener('input', function (e) {
+    music.setVolume(e.target.value / 100);
+  });
+  document.getElementById('bpm').addEventListener('change', function (e) {
+    music.setBpm(parseInt(e.target.value, 10));
+  });
+  keySel.addEventListener('change', function (e) {
+    music.setKey(parseInt(e.target.value, 10));
+    showTrack();
+  });
+})();
+</script>
+</body>
+</html>
