@@ -1,7 +1,12 @@
 /*
  * Procedural Soundtrack Engine — Stage 1 (Dec 14, 2026)
  * Dependency-free WebAudio liquid drum & bass generator.
- * No samples, no network. Same seed = same track.
+ * No samples, no network. Same seed = same track, including the noise
+ * buffer and every hat/snare noise offset (determinism fix, Dec 16, 2026):
+ * all render-time randomness is derived from the seed via separate
+ * mulberry32 streams, so progression/motif/swing streams are untouched and
+ * existing seeds keep their exact musical structure. The only remaining
+ * Math.random picks a seed when the caller supplies none.
  *
  * Embed in a game:
  *   <script src="engine.js"></script>
@@ -32,6 +37,29 @@
       h = Math.imul(h, 16777619);
     }
     return h >>> 0;
+  }
+
+  // Deterministic noise for hats/snare. The buffer stream reuses the seed
+  // derivation the WAV renderer already used (seed ^ 0x51ab), so live
+  // playback now matches the exported WAV noise for a given seed.
+  function noiseSamples(seed, len) {
+    var rng = mulberry32((seed ^ 0x51ab) >>> 0);
+    var out = new Float32Array(len);
+    for (var i = 0; i < len; i++) out[i] = rng() * 2 - 1;
+    return out;
+  }
+
+  // Deterministic start offset (seconds, [0, 0.5)) into the 1s noise buffer
+  // for one hat/snare hit, derived purely from (seed, bar, step, voice) —
+  // voice: 0 closed hat, 1 open hat, 2 snare. Pure function of position in
+  // the 32-bar loop, so live playback, every loop repeat, and the offline
+  // WAV render all slice the noise identically regardless of start time.
+  function noiseOffset(seed, bar, step, voice) {
+    var h = (seed ^ 0x6e6f6973) >>> 0; // 'nois'
+    h = Math.imul(h ^ (bar + 1), 0x9e3779b1); h ^= h >>> 13;
+    h = Math.imul(h ^ (step + 1), 0x85ebca6b); h ^= h >>> 13;
+    h = Math.imul(h ^ (voice + 1), 0xc2b2ae35); h ^= h >>> 16;
+    return mulberry32(h >>> 0)() * 0.5;
   }
 
   var NOTE_NAMES = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B'];
@@ -134,6 +162,8 @@
 
   function Engine(opts) {
     opts = opts || {};
+    // No seed supplied -> pick one at random; from then on the seed alone
+    // determines the track. Supply a seed for a reproducible track.
     this.seed = (opts.seed != null ? opts.seed : Math.floor(Math.random() * 1e9)) >>> 0;
     this.bpm = opts.bpm || 174;
     this.keyRoot = opts.keyRoot != null ? opts.keyRoot : 45; // A minor default
@@ -176,16 +206,21 @@
     this.delay.connect(dFilter); dFilter.connect(fb); fb.connect(this.delay);
     var dOut = ctx.createGain(); dOut.gain.value = 0.35;
     this.delay.connect(dOut); dOut.connect(this.master);
-    // noise buffer for hats/snare
-    var len = ctx.sampleRate * 1;
-    this._noise = ctx.createBuffer(1, len, ctx.sampleRate);
-    var data = this._noise.getChannelData(0);
-    for (var i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+    // noise buffer for hats/snare (seeded: same seed, same noise)
+    this._noise = this._makeNoise(ctx);
     var self = this;
     document.addEventListener('visibilitychange', function () {
       if (!self.playing) return;
       if (document.hidden) { self._suspend(); } else { self._resume(); }
     });
+  };
+
+  // 1s seeded noise buffer on the given context (live or offline).
+  Engine.prototype._makeNoise = function (ctx) {
+    var len = ctx.sampleRate * 1;
+    var buf = ctx.createBuffer(1, len, ctx.sampleRate);
+    buf.getChannelData(0).set(noiseSamples(this.seed, len));
+    return buf;
   };
 
   Engine.prototype._suspend = function () {
@@ -244,6 +279,8 @@
   };
   Engine.prototype.setSeed = function (seed) {
     this.seed = seed >>> 0; this.bar = 0; this._buildTrack();
+    // keep the live noise buffer in step with the new seed
+    if (this._ctx && !this._offline) this._noise = this._makeNoise(this._ctx);
   };
   Engine.prototype.setBpm = function (bpm) {
     this.bpm = bpm;
@@ -275,10 +312,7 @@
     this.delay.connect(dFilter); dFilter.connect(fb); fb.connect(this.delay);
     var dOut = ctx.createGain(); dOut.gain.value = 0.35;
     this.delay.connect(dOut); dOut.connect(this.master);
-    this._noise = ctx.createBuffer(1, sr, sr);
-    var nd = this._noise.getChannelData(0);
-    var nrng = mulberry32(this.seed ^ 0x51ab);
-    for (var i = 0; i < nd.length; i++) nd[i] = nrng() * 2 - 1;
+    this._noise = this._makeNoise(ctx);
     try {
       for (var bar = 0; bar < 32; bar++) {
         this._scheduleBar(bar, 0.05 + bar * barDuration(this.bpm));
@@ -304,7 +338,7 @@
     o.connect(g); g.connect(this.master);
     o.start(t); o.stop(t + 0.26);
   };
-  Engine.prototype._hat = function (t, vel, open) {
+  Engine.prototype._hat = function (t, vel, open, offset) {
     var ctx = this._ctx, s = ctx.createBufferSource(); s.buffer = this._noise;
     var f = ctx.createBiquadFilter(); f.type = 'highpass'; f.frequency.value = 7800;
     var g = ctx.createGain();
@@ -312,9 +346,10 @@
     g.gain.setValueAtTime(vel, t);
     g.gain.exponentialRampToValueAtTime(0.001, t + dur);
     s.connect(f); f.connect(g); g.connect(this.master);
-    s.start(t, Math.random() * 0.5); s.stop(t + dur + 0.02);
+    s.start(t, offset != null ? offset : noiseOffset(this.seed, 0, 0, open ? 1 : 0));
+    s.stop(t + dur + 0.02);
   };
-  Engine.prototype._snare = function (t, vel) {
+  Engine.prototype._snare = function (t, vel, offset) {
     var ctx = this._ctx, s = ctx.createBufferSource(); s.buffer = this._noise;
     var f = ctx.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1900; f.Q.value = 0.7;
     var g = ctx.createGain();
@@ -326,7 +361,8 @@
     og.gain.setValueAtTime(vel * 0.5, t);
     og.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
     o.connect(og); og.connect(this.master);
-    s.start(t, Math.random() * 0.5); s.stop(t + 0.2);
+    s.start(t, offset != null ? offset : noiseOffset(this.seed, 0, 0, 2));
+    s.stop(t + 0.2);
     o.start(t); o.stop(t + 0.1);
   };
   Engine.prototype._sub = function (t, midi, dur, vel) {
@@ -448,11 +484,11 @@
       }
     }
     if (section === 'drop' || section === 'build' || energy > 0.55) {
-      this._snare(t0 + beat, 0.30 + 0.25 * energy);       // beat 2
-      this._snare(t0 + beat * 3, 0.30 + 0.25 * energy);   // beat 4
+      this._snare(t0 + beat, 0.30 + 0.25 * energy, noiseOffset(this.seed, bar, 4, 2));       // beat 2
+      this._snare(t0 + beat * 3, 0.30 + 0.25 * energy, noiseOffset(this.seed, bar, 12, 2));   // beat 4
       if (energy > 0.6) { // ghost snares
-        if (rng() < 0.6) this._snare(stepTime(t0, 15, this.bpm, this.swing), 0.08);
-        if (rng() < 0.4) this._snare(stepTime(t0, 3, this.bpm, this.swing), 0.06);
+        if (rng() < 0.6) this._snare(stepTime(t0, 15, this.bpm, this.swing), 0.08, noiseOffset(this.seed, bar, 15, 2));
+        if (rng() < 0.4) this._snare(stepTime(t0, 3, this.bpm, this.swing), 0.06, noiseOffset(this.seed, bar, 3, 2));
       }
     }
     // Hats: 8ths baseline, 16ths + open hat as energy rises
@@ -460,9 +496,11 @@
     for (var h = 0; h < 16; h += hatEvery) {
       var accent = h % 4 === 2 ? 1 : 0.55;
       this._hat(stepTime(t0, h, this.bpm, this.swing),
-        (0.05 + 0.09 * energy) * accent * (0.8 + rng() * 0.4), false);
+        (0.05 + 0.09 * energy) * accent * (0.8 + rng() * 0.4), false,
+        noiseOffset(this.seed, bar, h, 0));
     }
-    if (energy > 0.65) this._hat(stepTime(t0, 14, this.bpm, this.swing), 0.10, true);
+    if (energy > 0.65) this._hat(stepTime(t0, 14, this.bpm, this.swing), 0.10, true,
+      noiseOffset(this.seed, bar, 14, 1));
 
     // Icy bells: sparse motif from chord tones, seeded per bar
     if (energy > 0.3) {
@@ -489,7 +527,9 @@
     midiToFreq: midiToFreq,
     NOTE_NAMES: NOTE_NAMES,
     parseParams: parseParams,
-    encodeWav: encodeWav
+    encodeWav: encodeWav,
+    noiseSamples: noiseSamples,
+    noiseOffset: noiseOffset
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   global.ProceduralSoundtrack = api;
